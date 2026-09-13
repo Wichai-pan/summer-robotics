@@ -60,6 +60,11 @@ class WhiteBoardClient:
     def begin_pick(self) -> dict[str, Any]:
         return self.call("begin_pick")
 
+    def begin_folded_return(
+        self, positions: Mapping[str, float]
+    ) -> dict[str, Any]:
+        return self.call("begin_folded_return", positions=dict(positions))
+
     def arm_command(
         self, mission_id: str, positions: Mapping[str, float]
     ) -> dict[str, Any]:
@@ -260,6 +265,8 @@ def parse_args() -> argparse.Namespace:
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("status")
     commands.add_parser("begin-pick")
+    folded_return = commands.add_parser("begin-folded-return")
+    folded_return.add_argument("--positions", required=True, type=_joint_json)
     arm = commands.add_parser("arm-command")
     arm.add_argument("--mission-id", required=True)
     arm.add_argument("--positions", required=True, type=_joint_json)

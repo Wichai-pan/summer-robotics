@@ -178,6 +178,49 @@ def test_torque_free_pick_preflight_does_not_start_heartbeat_watchdog() -> None:
     assert controller.status()["arm_enabled"] is False
 
 
+def test_broker_folded_return_uses_bounded_waypoints_then_releases() -> None:
+    clock = Clock()
+    backend = SimulatedWhiteBoardBackend()
+    backend.positions = {name: -3.0 for name in ARM_JOINTS}
+    controller = WhiteBoardController(
+        backend,
+        limits=SafetyLimits(homing_max_step_deg=1.0, homing_tolerance_deg=0.1),
+        clock=clock,
+    )
+    target = {name: 0.0 for name in ARM_JOINTS}
+
+    controller.handle({"op": "begin_folded_return", "positions": target})
+    assert controller.state is CarryState.HOMING
+    assert controller.arm_enabled is True
+
+    controller.tick()
+    first_waypoint = backend.events[-1][1]["positions"]
+    assert first_waypoint["shoulder_lift"] == -2.0
+    assert first_waypoint["wrist_roll"] == -3.0
+
+    for _ in range(4):
+        clock.value += 0.1
+        controller.tick()
+
+    assert controller.state is CarryState.IDLE
+    assert controller.arm_enabled is False
+    assert backend.arm_released is True
+    assert controller.status()["warning"] == "broker folded-pose return complete"
+
+
+def test_broker_folded_return_rejects_active_carry_mission() -> None:
+    backend = SimulatedWhiteBoardBackend()
+    controller = WhiteBoardController(backend)
+    start_carry(controller)
+    with pytest.raises(RequestError, match="current=CARRY_HOLD"):
+        controller.handle(
+            {
+                "op": "begin_folded_return",
+                "positions": {name: 0.0 for name in ARM_JOINTS},
+            }
+        )
+
+
 def test_critical_temperature_stops_navigation_but_does_not_drop() -> None:
     clock = Clock()
     backend = SimulatedWhiteBoardBackend()

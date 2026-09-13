@@ -33,6 +33,7 @@ ARM_JOINTS = (
 
 class CarryState(str, Enum):
     IDLE = "IDLE"
+    HOMING = "HOMING"
     PICKING = "PICKING"
     CARRY_HOLD = "CARRY_HOLD"
     NAVIGATING = "NAVIGATING"
@@ -89,6 +90,9 @@ class SafetyLimits:
     temperature_critical_c: float = 65.0
     hold_tracking_error_deg: float = 12.0
     health_interval_s: float = 1.0
+    homing_max_step_deg: float = 0.5
+    homing_tolerance_deg: float = 1.5
+    homing_timeout_s: float = 45.0
 
     def __post_init__(self) -> None:
         for name in (
@@ -97,6 +101,9 @@ class SafetyLimits:
             "carry_timeout_s",
             "hold_tracking_error_deg",
             "health_interval_s",
+            "homing_max_step_deg",
+            "homing_tolerance_deg",
+            "homing_timeout_s",
         ):
             if not math.isfinite(getattr(self, name)) or getattr(self, name) <= 0:
                 raise ValueError(f"{name} must be finite and positive")
@@ -147,10 +154,12 @@ class WhiteBoardController:
         self.state = CarryState.IDLE
         self.mission_id: str | None = None
         self.hold_target: dict[str, float] | None = None
+        self.homing_target: dict[str, float] | None = None
         self.arm_enabled = False
         self.last_arm_command_at: float | None = None
         self.last_wheel_command_at: float | None = None
         self.carry_started_at: float | None = None
+        self.homing_started_at: float | None = None
         self.fault_reason: str | None = None
         self.warning: str | None = None
         self.last_health: dict[str, Any] = {}
@@ -219,6 +228,7 @@ class WhiteBoardController:
             "fault_reason": self.fault_reason,
             "warning": self.warning,
             "health": self.last_health,
+            "homing": self.state is CarryState.HOMING,
         }
 
     def handle(self, request: Mapping[str, Any]) -> dict[str, Any]:
@@ -276,6 +286,23 @@ class WhiteBoardController:
             self.carry_started_at = None
             self.fault_reason = None
             self.warning = None
+            return self.status()
+
+        if operation == "begin_folded_return":
+            # This is intentionally a broker-owned action: callers may not
+            # open the white serial port just to restore a policy start pose.
+            # It is valid only while no carry mission is active.
+            self._require_state(CarryState.IDLE)
+            target = _finite_joint_map(request.get("positions"), require_all=True)
+            self.backend.arm_prepare(preserve_torque=False)
+            self.backend.arm_enable()
+            self.arm_enabled = True
+            self.homing_target = target
+            self.homing_started_at = self._now()
+            self.last_arm_command_at = self.homing_started_at
+            self.warning = "broker is returning white arm to the reviewed folded pose"
+            self.fault_reason = None
+            self.state = CarryState.HOMING
             return self.status()
 
         self._require_mission(request)
@@ -434,6 +461,59 @@ class WhiteBoardController:
         if self._closed:
             return
         now = self._now()
+
+        if self.state is CarryState.HOMING:
+            assert self.homing_target is not None
+            assert self.homing_started_at is not None
+            if now - self.homing_started_at > self.limits.homing_timeout_s:
+                self._capture_hold_target()
+                self.state = CarryState.FAULT_HOLDING
+                self.fault_reason = (
+                    "broker folded-pose return timed out after "
+                    f"{self.limits.homing_timeout_s:.1f}s"
+                )
+                self.homing_target = None
+                self.homing_started_at = None
+                return
+
+            current = _finite_joint_map(
+                self.backend.arm_positions(), require_all=True
+            )
+            errors = {
+                name: abs(current[name] - self.homing_target[name])
+                for name in ARM_JOINTS
+                if name != "wrist_roll"
+            }
+            if all(
+                error <= self.limits.homing_tolerance_deg
+                for error in errors.values()
+            ):
+                # This restores only an empty, folded arm. Releasing after a
+                # verified return lets the subsequent Pick preflight own the
+                # normal torque lifecycle.
+                self.backend.arm_command(self.homing_target, wrist_velocity_raw=0)
+                self.backend.arm_release()
+                self.arm_enabled = False
+                self.state = CarryState.IDLE
+                self.homing_target = None
+                self.homing_started_at = None
+                self.last_arm_command_at = None
+                self.warning = "broker folded-pose return complete"
+                return
+
+            waypoint = dict(current)
+            for name in ARM_JOINTS:
+                if name == "wrist_roll":
+                    continue
+                delta = self.homing_target[name] - current[name]
+                bounded = max(
+                    -self.limits.homing_max_step_deg,
+                    min(self.limits.homing_max_step_deg, delta),
+                )
+                waypoint[name] = current[name] + bounded
+            self.backend.arm_command(waypoint, wrist_velocity_raw=0)
+            self.last_arm_command_at = now
+            return
 
         if (
             self.state in {CarryState.PICKING, CarryState.PLACING}

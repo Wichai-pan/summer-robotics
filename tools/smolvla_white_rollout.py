@@ -88,6 +88,15 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--folded-tolerance-deg", type=float, default=8.0)
     parser.add_argument("--folded-gripper-tolerance", type=float, default=10.0)
+    parser.add_argument(
+        "--broker-folded-return-timeout-s",
+        type=float,
+        default=45.0,
+        help=(
+            "maximum time for broker-owned return to the reviewed folded pose "
+            "before a broker Pick begins"
+        ),
+    )
     parser.add_argument("--white-wrist-device", default="/dev/wrist-2-4-1")
     parser.add_argument("--camera-width", type=int, default=640)
     parser.add_argument("--camera-height", type=int, default=480)
@@ -577,6 +586,7 @@ def main() -> int:
         args.fps,
         args.folded_tolerance_deg,
         args.folded_gripper_tolerance,
+        args.broker_folded_return_timeout_s,
         args.max_camera_age_s,
         args.max_state_range_tolerance,
         args.max_wrist_state_range_tolerance,
@@ -753,13 +763,8 @@ def main() -> int:
         if not robot.is_calibrated:
             raise RuntimeError(f"white motor registers do not match {args.white_id}")
 
-        if broker_robot is not None and args.execute and args.broker_phase == "pick":
-            # Pick preflight sets the wrist to the same torque-free, velocity-mode
-            # branch used during recording before inspecting the model start state.
-            broker_mission_id = broker_robot.begin_pick()
-            wrist_velocity_mode = True
-        position_state = positions(robot.get_observation())
-        position_wrist_raw = raw_wrist(robot.bus)
+        folded_reference: dict[str, float] | None = None
+        folded_wrist_raw: int | None = None
         if args.start_from_current:
             print(
                 "CONTINUATION MODE：跳过 folded 起点检查；将使用当前姿态和最新画面"
@@ -769,6 +774,70 @@ def main() -> int:
             folded_reference, folded_wrist_raw = load_folded_pose(
                 args.folded_pose_json
             )
+
+            # A physical SmolVLA Pick is allowed to return an empty arm to the
+            # reviewed dataset start pose, but only through the persistent
+            # broker.  This avoids reopening the white serial device between
+            # Carry and the next Pick.
+            if (
+                broker_robot is not None
+                and broker_client is not None
+                and args.execute
+                and args.broker_phase == "pick"
+            ):
+                preflight_state = positions(robot.get_observation())
+                preflight_wrist_raw = raw_wrist(robot.bus)
+                preflight_violations = folded_pose_violations(
+                    preflight_state,
+                    folded_reference,
+                    args.folded_tolerance_deg,
+                    args.folded_gripper_tolerance,
+                    current_wrist_raw=preflight_wrist_raw,
+                    reference_wrist_raw=folded_wrist_raw,
+                )
+                # The broker owns wrist_roll in velocity mode. The VLA
+                # preflight must not command a wrapped absolute wrist target.
+                preflight_violations.pop(WRIST, None)
+                if preflight_violations:
+                    detail = ", ".join(
+                        f"{joint}={error:+.1f}"
+                        for joint, error in preflight_violations.items()
+                    )
+                    print(
+                        "BROKER_FOLDED_RETURN starting: " + detail,
+                        flush=True,
+                    )
+                    broker_client.begin_folded_return(folded_reference)
+                    deadline = (
+                        time.monotonic() + args.broker_folded_return_timeout_s
+                    )
+                    while True:
+                        broker_status = broker_client.status()
+                        state = str(broker_status.get("state"))
+                        if state == "IDLE":
+                            break
+                        if state != "HOMING":
+                            raise RuntimeError(
+                                "broker folded-pose return did not complete: "
+                                + str(broker_status.get("fault_reason") or state)
+                            )
+                        if time.monotonic() >= deadline:
+                            raise RuntimeError(
+                                "broker folded-pose return client wait timed out"
+                            )
+                        time.sleep(0.10)
+                    print("BROKER_FOLDED_RETURN complete", flush=True)
+
+        if broker_robot is not None and args.execute and args.broker_phase == "pick":
+            # Pick preflight configures the wrist in the same torque-free,
+            # velocity-mode branch used during recording.
+            broker_mission_id = broker_robot.begin_pick()
+            wrist_velocity_mode = True
+        position_state = positions(robot.get_observation())
+        position_wrist_raw = raw_wrist(robot.bus)
+        if not args.start_from_current:
+            assert folded_reference is not None
+            assert folded_wrist_raw is not None
             violations = folded_pose_violations(
                 position_state,
                 folded_reference,
