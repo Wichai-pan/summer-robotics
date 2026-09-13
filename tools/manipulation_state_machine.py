@@ -18,6 +18,8 @@ class State(Enum):
     VERIFY_PLACE = auto()
     VERIFY_RELEASE = auto()
     RETURN_EMPTY = auto()
+    AUTO_RETURN_EMPTY = auto()
+    WAIT_FINAL_Q = auto()
     VERIFY_EMPTY = auto()
     FINALIZE_PLACE = auto()
     DONE = auto()
@@ -38,8 +40,23 @@ ALLOWED: dict[State, set[State]] = {
     State.RECORD_PLACE: {State.VERIFY_PLACE, State.DONE, State.FAULT},
     State.VERIFY_PLACE: {State.RECORD_PLACE, State.VERIFY_RELEASE, State.FAULT},
     State.VERIFY_RELEASE: {State.RECORD_PLACE, State.RETURN_EMPTY, State.FAULT},
-    State.RETURN_EMPTY: {State.VERIFY_EMPTY, State.DONE, State.FAULT},
-    State.VERIFY_EMPTY: {State.RETURN_EMPTY, State.FINALIZE_PLACE, State.FAULT},
+    # The standalone place collector may still verify a manually reached
+    # endpoint directly.  The combined collector takes the AUTO_RETURN_EMPTY
+    # branch and requires WAIT_FINAL_Q before accepting q.
+    State.RETURN_EMPTY: {
+        State.AUTO_RETURN_EMPTY,
+        State.VERIFY_EMPTY,
+        State.DONE,
+        State.FAULT,
+    },
+    State.AUTO_RETURN_EMPTY: {State.WAIT_FINAL_Q, State.FAULT},
+    State.WAIT_FINAL_Q: {State.VERIFY_EMPTY, State.FAULT},
+    State.VERIFY_EMPTY: {
+        State.RETURN_EMPTY,
+        State.WAIT_FINAL_Q,
+        State.FINALIZE_PLACE,
+        State.FAULT,
+    },
     State.FINALIZE_PLACE: {State.DONE, State.FAULT},
     State.DONE: set(),
     State.FAULT: {State.DONE},
@@ -59,6 +76,8 @@ PLACE_RECORDED_STATES = {
     State.VERIFY_PLACE,
     State.VERIFY_RELEASE,
     State.RETURN_EMPTY,
+    State.AUTO_RETURN_EMPTY,
+    State.WAIT_FINAL_Q,
 }
 
 

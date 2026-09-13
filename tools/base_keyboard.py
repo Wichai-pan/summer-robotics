@@ -14,6 +14,7 @@ import os
 import select
 import signal
 import sys
+import threading
 import time
 from typing import Protocol
 
@@ -33,6 +34,109 @@ OP_MODE, TORQUE, GOAL_VEL, LOCK = 33, 40, 46, 55
 MODE_VELOCITY = 1
 SIGN_BIT = 15
 MOVEMENT_KEYS = frozenset("wasdqe")
+
+
+class OdomSafetyState:
+    """Track RGB-D odometry health without depending on ROS in unit tests."""
+
+    def __init__(self, loss_timeout_s: float, stale_timeout_s: float):
+        self.loss_timeout_s = loss_timeout_s
+        self.stale_timeout_s = stale_timeout_s
+        self.last_message_at: float | None = None
+        self.lost_since: float | None = None
+        self.healthy_seen = False
+
+    def observe(self, lost: bool, now: float) -> None:
+        self.last_message_at = now
+        if lost:
+            if self.lost_since is None:
+                self.lost_since = now
+        else:
+            self.healthy_seen = True
+            self.lost_since = None
+
+    def abort_reason(self, now: float) -> str | None:
+        if self.lost_since is not None and now - self.lost_since >= self.loss_timeout_s:
+            return f"odometry remained lost for {now - self.lost_since:.2f}s"
+        if (
+            self.healthy_seen
+            and self.last_message_at is not None
+            and now - self.last_message_at >= self.stale_timeout_s
+        ):
+            return f"odometry messages stopped for {now - self.last_message_at:.2f}s"
+        return None
+
+
+class RosOdomSafetyMonitor:
+    """Subscribe to OdomInfo and expose a fail-closed base stop decision."""
+
+    def __init__(self, topic: str, loss_timeout_s: float, stale_timeout_s: float):
+        try:
+            import rclpy
+            from rclpy.context import Context
+            from rclpy.executors import SingleThreadedExecutor
+            from rclpy.signals import SignalHandlerOptions
+            from rtabmap_msgs.msg import OdomInfo
+        except ImportError as exc:
+            raise RuntimeError("ROS odometry watchdog dependencies are unavailable") from exc
+
+        self.rclpy = rclpy
+        self.context = Context()
+        rclpy.init(
+            args=None,
+            context=self.context,
+            signal_handler_options=SignalHandlerOptions.NO,
+        )
+        self.node = rclpy.create_node("base_keyboard_odom_watchdog", context=self.context)
+        self.executor = SingleThreadedExecutor(context=self.context)
+        self.executor.add_node(self.node)
+        self.state = OdomSafetyState(loss_timeout_s, stale_timeout_s)
+        self.condition = threading.Condition()
+        self.stop_event = threading.Event()
+        self.error: Exception | None = None
+
+        def receive(message: object) -> None:
+            with self.condition:
+                self.state.observe(bool(message.lost), time.monotonic())
+                self.condition.notify_all()
+
+        self.subscription = self.node.create_subscription(OdomInfo, topic, receive, 10)
+        self.thread = threading.Thread(target=self._spin, daemon=True)
+        self.thread.start()
+
+    def _spin(self) -> None:
+        try:
+            while not self.stop_event.is_set():
+                self.executor.spin_once(timeout_sec=0.1)
+        except Exception as exc:
+            self.error = exc
+            with self.condition:
+                self.condition.notify_all()
+
+    def wait_until_healthy(self, timeout_s: float) -> bool:
+        deadline = time.monotonic() + timeout_s
+        with self.condition:
+            while not self.state.healthy_seen and self.error is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self.condition.wait(min(remaining, 0.1))
+        return self.state.healthy_seen and self.error is None
+
+    def abort_reason(self) -> str | None:
+        if self.error is not None:
+            return f"odometry watchdog failed: {self.error}"
+        with self.condition:
+            return self.state.abort_reason(time.monotonic())
+
+    def close(self) -> None:
+        self.stop_event.set()
+        self.thread.join(timeout=1.0)
+        self.executor.remove_node(self.node)
+        self.executor.shutdown(timeout_sec=1.0)
+        self.node.destroy_node()
+        if self.context.ok():
+            self.rclpy.shutdown(context=self.context)
 
 
 def encode_sm(value: float) -> int:
@@ -429,6 +533,28 @@ def parse_args() -> argparse.Namespace:
         help="automatically stop and exit after this many seconds",
     )
     parser.add_argument(
+        "--odom-info-topic",
+        help="stop and disable wheel torque when this rtabmap OdomInfo topic is lost",
+    )
+    parser.add_argument(
+        "--odom-startup-timeout-s",
+        type=float,
+        default=5.0,
+        help="maximum wait for one healthy odometry message before torque enable",
+    )
+    parser.add_argument(
+        "--odom-loss-timeout-s",
+        type=float,
+        default=0.75,
+        help="continuous odometry loss that revokes base control",
+    )
+    parser.add_argument(
+        "--odom-stale-timeout-s",
+        type=float,
+        default=1.0,
+        help="missing odometry messages that revoke base control",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="print key mappings and wheel commands without importing serial or opening hardware",
@@ -452,6 +578,8 @@ def main() -> int:
         raise SystemExit("--xy-speed-mps and --theta-speed-deg-s must be positive")
     if args.max_runtime_s is not None and args.max_runtime_s <= 0:
         raise SystemExit("--max-runtime-s must be positive")
+    if min(args.odom_startup_timeout_s, args.odom_loss_timeout_s, args.odom_stale_timeout_s) <= 0:
+        raise SystemExit("odometry watchdog timeouts must be positive")
     if args.dry_run:
         return dry_run(args.xy_speed_mps, args.theta_speed_deg_s)
 
@@ -486,6 +614,7 @@ def main() -> int:
     result = 1
     shutdown_errors: list[str] = []
     termination_signal: int | None = None
+    odom_monitor: RosOdomSafetyMonitor | None = None
     previous_signal_handlers: dict[int, object] = {}
 
     def request_shutdown(signum: int, _frame: object) -> None:
@@ -508,6 +637,19 @@ def main() -> int:
             print("Cancelled; wheel torque was not enabled.")
             result = 2
         else:
+            if args.odom_info_topic:
+                print(f"Waiting for healthy odometry on {args.odom_info_topic} before torque enable.")
+                odom_monitor = RosOdomSafetyMonitor(
+                    args.odom_info_topic,
+                    args.odom_loss_timeout_s,
+                    args.odom_stale_timeout_s,
+                )
+                if not odom_monitor.wait_until_healthy(args.odom_startup_timeout_s):
+                    detail = odom_monitor.abort_reason()
+                    raise RuntimeError(
+                        (detail or "healthy odometry was not observed")
+                        + "; wheel torque remains disabled"
+                    )
             input_backend.connect()
             input_connected = True
 
@@ -535,6 +677,12 @@ def main() -> int:
             period = 1.0 / LOOP_HZ
             started = time.monotonic()
             while termination_signal is None and not input_backend.should_exit():
+                if odom_monitor is not None:
+                    odom_abort = odom_monitor.abort_reason()
+                    if odom_abort is not None:
+                        print(f"ODOMETRY SAFETY STOP: {odom_abort}. Revoking base control.")
+                        result = 3
+                        break
                 if args.max_runtime_s is not None and time.monotonic() - started >= args.max_runtime_s:
                     print("Base session time limit reached; stopping.")
                     break
@@ -551,7 +699,10 @@ def main() -> int:
                     COMM_SUCCESS,
                 )
                 time.sleep(period)
-            result = 128 + termination_signal if termination_signal is not None else 0
+            if termination_signal is not None:
+                result = 128 + termination_signal
+            elif result != 3:
+                result = 0
     finally:
         shutdown_errors = shutdown_hardware(
             input_backend,
@@ -560,6 +711,8 @@ def main() -> int:
             port_handler,
             COMM_SUCCESS,
         )
+        if odom_monitor is not None:
+            odom_monitor.close()
         if shutdown_errors:
             print("WARNING: base shutdown was incomplete:", file=sys.stderr)
             for error in shutdown_errors:

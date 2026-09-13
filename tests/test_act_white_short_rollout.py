@@ -1,16 +1,177 @@
 import pytest
+from pathlib import Path
 
 from act_white_short_rollout import (
+    EndpointPoseDetector,
     GripperContactSupervisor,
     action_dict,
     clamp_position_to_total_envelope,
     clamp_rollout_live_state,
     intersect_position_action_with_state_bounds,
     keep_wrist_velocity_inside_state_support,
+    fixed_place_action,
+    fixed_post_grasp_action,
+    load_fixed_place,
+    load_fixed_post_grasp_lift,
     rollout_guarded_action,
     summarize_policy_chunks,
     total_travel_violations,
 )
+
+
+def test_fixed_post_grasp_lift_freezes_gripper_and_reaches_transport_pose() -> None:
+    root = Path(__file__).resolve().parents[1]
+    schedule = load_fixed_post_grasp_lift(
+        root / "configs" / "act" / "paper_tissue_fixed_post_grasp_lift_v1.json"
+    )
+    names = [
+        "shoulder_pan.pos",
+        "shoulder_lift.pos",
+        "elbow_flex.pos",
+        "wrist_flex.pos",
+        "wrist_roll.vel_deg_s",
+        "gripper.pos",
+    ]
+    start = {
+        "shoulder_pan": -12.0,
+        "shoulder_lift": -22.0,
+        "elbow_flex": -32.0,
+        "wrist_flex": -61.0,
+    }
+    first = action_dict(
+        names,
+        fixed_post_grasp_action(
+            elapsed_step=0,
+            action_names=names,
+            start_positions=start,
+            start_gripper=52.0,
+            single_grasp=schedule["single_grasp"],
+            waypoints=schedule["waypoints"],
+        ),
+    )
+    grasped = action_dict(
+        names,
+        fixed_post_grasp_action(
+            elapsed_step=39,
+            action_names=names,
+            start_positions=start,
+            start_gripper=52.0,
+            single_grasp=schedule["single_grasp"],
+            waypoints=schedule["waypoints"],
+        ),
+    )
+    final = action_dict(
+        names,
+        fixed_post_grasp_action(
+            elapsed_step=200,
+            action_names=names,
+            start_positions=start,
+            start_gripper=52.0,
+            single_grasp=schedule["single_grasp"],
+            waypoints=schedule["waypoints"],
+        ),
+    )
+    assert schedule["switch_step"] == 180
+    assert first["elbow_flex.pos"] == start["elbow_flex"]
+    assert first["gripper.pos"] < 52.0
+    assert grasped["gripper.pos"] == 23.0
+    assert final == {
+        "shoulder_pan.pos": -7.0,
+        "shoulder_lift.pos": -22.0,
+        "elbow_flex.pos": 20.0,
+        "wrist_flex.pos": -99.0,
+        "wrist_roll.vel_deg_s": 0.0,
+        "gripper.pos": 23.0,
+    }
+
+
+def test_fixed_place_opens_once_then_finishes_folded_and_empty() -> None:
+    root = Path(__file__).resolve().parents[1]
+    schedule = load_fixed_place(
+        root / "configs" / "act" / "paper_tissue_sofa_waiting_fixed_place_v1.json"
+    )
+    names = [
+        "shoulder_pan.pos",
+        "shoulder_lift.pos",
+        "elbow_flex.pos",
+        "wrist_flex.pos",
+        "wrist_roll.vel_deg_s",
+        "gripper.pos",
+    ]
+    start = {
+        "shoulder_pan": -7.0,
+        "shoulder_lift": -22.0,
+        "elbow_flex": 20.0,
+        "wrist_flex": -99.0,
+        "gripper": 23.0,
+    }
+    released, release_phase = fixed_place_action(
+        elapsed_step=149,
+        action_names=names,
+        start_positions=start,
+        phases=schedule["phases"],
+    )
+    final, final_phase = fixed_place_action(
+        elapsed_step=500,
+        action_names=names,
+        start_positions=start,
+        phases=schedule["phases"],
+    )
+    released = action_dict(names, released)
+    final = action_dict(names, final)
+    assert release_phase == "release_once"
+    assert released["gripper.pos"] == 45.0
+    assert final_phase == "close_empty"
+    assert final == {
+        "shoulder_pan.pos": -7.0,
+        "shoulder_lift.pos": -23.0,
+        "elbow_flex.pos": 97.0,
+        "wrist_flex.pos": -99.0,
+        "wrist_roll.vel_deg_s": 0.0,
+        "gripper.pos": 2.0,
+    }
+
+
+def test_broker_pick_acquires_training_wrist_mode_before_start_snapshot() -> None:
+    source = (Path(__file__).resolve().parents[1] / "tools" / "act_white_short_rollout.py").read_text(
+        encoding="utf-8"
+    )
+    acquire = 'broker_mission_id = broker_robot.begin_pick()'
+    inspect = 'position_state = positions(robot.get_observation())'
+    ignore_false_raw_branch = 'violations.pop(WRIST, None)'
+    assert source.index(acquire) < source.index(inspect)
+    assert ignore_false_raw_branch in source
+
+
+def test_endpoint_pose_detector_requires_minimum_step_and_stability() -> None:
+    detector = EndpointPoseDetector(
+        ranges={"elbow_flex": (8.0, 42.0), "gripper": (5.0, 26.0)},
+        minimum_step=240,
+        confirmation_s=0.4,
+    )
+    state = {"elbow_flex": 20.0, "gripper": 18.0}
+    assert detector.update(step=239, now_s=1.0, state=state)[0] is False
+    assert detector.update(step=240, now_s=2.0, state=state)[0] is False
+    assert detector.update(step=248, now_s=2.4, state=state)[0] is True
+
+
+def test_endpoint_pose_detector_resets_when_pose_leaves_range() -> None:
+    detector = EndpointPoseDetector(
+        ranges={"elbow_flex": (8.0, 42.0)},
+        minimum_step=0,
+        confirmation_s=0.4,
+    )
+    assert detector.update(
+        step=0, now_s=1.0, state={"elbow_flex": 20.0}
+    )[0] is False
+    detected, errors = detector.update(
+        step=1, now_s=1.3, state={"elbow_flex": 0.0}
+    )
+    assert detected is False
+    assert errors == {"elbow_flex": -8.0}
+    assert detector.update(
+        step=2, now_s=2.0, state={"elbow_flex": 20.0}
+    )[0] is False
 
 
 def test_gripper_supervisor_latches_contact_holds_then_releases() -> None:

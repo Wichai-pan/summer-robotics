@@ -36,7 +36,8 @@ takes priority when continued torque is unsafe.
 | `HOLD` / `WAIT_FOR_PLACE` | no | arm hold, base wait/navigation |
 | `RECORD_PLACE` | yes | move the held object onto its support |
 | `VERIFY_PLACE` / `VERIFY_RELEASE` | yes | supervised support and release sequence |
-| `RETURN_EMPTY` | yes | withdraw and return empty |
+| `RETURN_EMPTY` | yes | withdraw and use the leader for an approximate empty return |
+| `AUTO_RETURN_EMPTY` / `WAIT_FINAL_Q` | yes | `w` performs a bounded fixed-pose return and holds for `q` |
 | `VERIFY_EMPTY` / `FINALIZE_PLACE` | no | final pose gate and encoding |
 
 The `v` key itself is the supervised grasp-success label. There is no automatic
@@ -142,8 +143,17 @@ while the base moves. The two roots must be different because pick and place
 remain separate policies and must never become one continuous episode.
 
 ```bash
-./scripts/jetson_robot_exec.sh --gemini --wrist-a --black --white --interactive -- \
-  python3 tools/black_leads_white_pick_hold_place.py \
+./scripts/jetson_robot_exec.sh \
+  --host-network \
+  --wrist-a \
+  --black \
+  --white \
+  --interactive \
+  -- \
+  env FORESTBRIDGE_GEMINI_SHARED_DIR=/dev/shm/forestbridge-gemini \
+  python3 tools/run_with_shared_gemini.py \
+  --script tools/black_leads_white_pick_hold_place.py \
+  --task "Pick up the measuring cup while keeping it level, retract slightly, and hold the grasp." \
   --pick-record-root /data/act/pick_level_cup_retract_hold_v2 \
   --pick-record-repo-id forestbridge/pick-level-cup-retract-hold-v2 \
   --pick-scene-version pick_level_cup_retract_hold_v2_20260907 \
@@ -159,8 +169,22 @@ remain separate policies and must never become one continuous episode.
   --max-speed-deg-s 30 --max-gripper-speed-s 60 \
   --tracking-error-deg 15 --wrist-max-speed-deg-s 8 \
   --wrist-max-travel-deg 60 --max-hold-temperature-c 60 \
-  --max-hold-gripper-error 8
+  --max-hold-gripper-error 80 \
+  --auto-return-speed-deg-s 12 \
+  --auto-return-gripper-speed-s 30 \
+  --auto-return-max-joint-travel-deg 45 \
+  --auto-return-max-gripper-travel 60 \
+  --auto-return-tolerance-deg 2 \
+  --auto-return-gripper-tolerance 3 \
+  --auto-return-settle-s 0.5 \
+  --auto-return-timeout-s 30
 ```
+
+This command consumes Gemini RGB from the persistent shared broker. Do not add
+`--gemini`: the broker already owns the raw camera and holds its hardware lock.
+Before collection, call `forestbridge_gemini_broker_configure` twice a few
+seconds apart and proceed only when `FORESTBRIDGE_GEMINI_BROKER_ACTIVE` remains
+`true`.
 
 Key sequence:
 
@@ -173,8 +197,16 @@ Key sequence:
    episode is then saved independently.
 6. `p`: directly confirm the cup is supported; open the gripper and press `o`
    to directly confirm release.
-7. Return the empty arm to the saved folded pose and press `q`. After the empty
-   endpoint passes, only the place episode is saved and torque is released.
+7. Use the black arm to bring the empty white arm approximately toward its
+   folded pose, clear the return path, and press `w`. The white arm then ignores
+   leader deltas and performs a speed-limited automatic return while those
+   state/action/image frames continue to be recorded. `w` is rejected if an
+   arm joint still needs more than 45 degrees, the gripper more than 60 units,
+   or wrist-roll more than 60 degrees of automatic correction.
+8. After the white arm reports that it is holding the fixed empty pose, press
+   `q` within 1-2 seconds. The endpoint is checked in the wrist's current
+   velocity-mode coordinate, then the place episode is saved and torque is
+   released.
 
 Before `b`, `x` discards the pending pick episode. After `b`, the pick episode
 has already been saved, so `x` discards only the in-progress place episode.

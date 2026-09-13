@@ -1,4 +1,8 @@
 import math
+import json
+import subprocess
+import sys
+from pathlib import Path
 
 from tools.slam_motion_odom_metrics import MotionThresholds, analyze_records
 
@@ -82,3 +86,40 @@ def test_non_finite_and_non_normalized_pose_are_reported_failures() -> None:
     report = analyze_records(non_normalized, LIMITS)
     assert report["status"] == "FAIL"
     assert any("normalized" in failure for failure in report["failures"])
+
+
+def test_cli_accepts_localization_rate_and_gap_thresholds(tmp_path: Path) -> None:
+    sample_path = tmp_path / "odom.jsonl"
+    report_path = tmp_path / "report.json"
+    sample = records([(0, 0, 0), (0.03, 0, 0), (0.06, 0, 0)], [0, 0, 0])
+    sample_path.write_text(
+        "".join(json.dumps(record) + "\n" for record in sample), encoding="utf-8"
+    )
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "tools/slam_motion_odom_metrics.py",
+            str(sample_path),
+            "--output",
+            str(report_path),
+            "--minimum-duration-s",
+            "0.2",
+            "--minimum-rate-hz",
+            "3.0",
+            "--minimum-info-rate-hz",
+            "3.0",
+            "--maximum-gap-s",
+            "0.75",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["status"] == "PASS"
+    assert report["thresholds"]["minimum_rate_hz"] == 3.0
+    assert report["thresholds"]["minimum_info_rate_hz"] == 3.0
+    assert report["thresholds"]["maximum_gap_s"] == 0.75

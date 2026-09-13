@@ -1,0 +1,84 @@
+{
+  "schema": "forestbridge/act_fixed_place/v1",
+  "purpose": "At the sofa waiting area, extend once, open once to drop paper tissue, and retract once without Gemini pose adjustment or ACT replanning",
+  "control_fps": 20,
+  "phases": [
+    {
+      "id": "extend_mid",
+      "duration_steps": 60,
+      "positions": {
+        "shoulder_pan": -12.0,
+        "shoulder_lift": -16.0,
+        "elbow_flex": -15.0,
+        "wrist_flex": -73.0,
+        "gripper": 23.0
+      }
+    },
+    {
+      "id": "extend_full",
+      "duration_steps": 60,
+      "positions": {
+        "shoulder_pan": -14.0,
+        "shoulder_lift": -26.0,
+        "elbow_flex": -45.0,
+        "wrist_flex": -42.0,
+        "gripper": 23.0
+      }
+    },
+    {
+      "id": "release_once",
+      "duration_steps": 30,
+      "positions": {
+        "shoulder_pan": -14.0,
+        "shoulder_lift": -26.0,
+        "elbow_flex": -45.0,
+        "wrist_flex": -42.0,
+        "gripper": 45.0
+      }
+    },
+    {
+      "id": "lift_clear",
+      "duration_steps": 60,
+      "positions": {
+        "shoulder_pan": -14.0,
+        "shoulder_lift": 10.0,
+        "elbow_flex": -45.0,
+        "wrist_flex": -58.0,
+        "gripper": 45.0
+      }
+    },
+    {
+      "id": "retract_mid",
+      "duration_steps": 80,
+      "positions": {
+        "shoulder_pan": -10.0,
+        "shoulder_lift": -10.0,
+        "elbow_flex": 30.0,
+        "wrist_flex": -99.0,
+        "gripper": 45.0
+      }
+    },
+    {
+      "id": "retract_folded",
+      "duration_steps": 80,
+      "positions": {
+        "shoulder_pan": -7.0,
+        "shoulder_lift": -23.0,
+        "elbow_flex": 97.0,
+        "wrist_flex": -99.0,
+        "gripper": 45.0
+      }
+    },
+    {
+      "id": "close_empty",
+      "duration_steps": 20,
+      "positions": {
+        "shoulder_pan": -7.0,
+        "shoulder_lift": -23.0,
+        "elbow_flex": 97.0,
+        "wrist_flex": -99.0,
+        "gripper": 2.0
+      }
+    }
+  ]
+}

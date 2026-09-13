@@ -1,0 +1,15 @@
+{
+  "schema": "forestbridge/slam/base-camera-transform/v1",
+  "status": "candidate",
+  "parent_frame": "base_link",
+  "child_frame": "camera_link",
+  "unit": "m",
+  "translation_m": [-0.04913, 0.025, 1.1825],
+  "rotation_xyzw": [0.007653, 0.175334, -0.042942, 0.983542],
+  "gimbal_reference_raw": {"7": 26, "8": 1924},
+  "source_files": [
+    "configs/slam/base_to_gemini_mapping_down_20deg_candidate.yaml",
+    "/data/config/gemini_gimbal_mapping_down_20deg_v1.json"
+  ],
+  "measurement_notes": "Temporary localization-recovery view. ID 7 was visually verified on 2026-09-05 as yaw with positive motion turning the camera right. This composes -5 degrees base yaw with the calibrated +20.21484375 degree pitch. Translation remains the standard-pose estimate, so this candidate is only for recovering a global hypothesis; return to the standard pose for final navigation-grade localization."
+}

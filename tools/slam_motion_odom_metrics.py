@@ -21,6 +21,7 @@ except ModuleNotFoundError:
 class MotionThresholds:
     minimum_duration_s: float = 10.0
     minimum_rate_hz: float = 5.0
+    minimum_info_rate_hz: float = 5.0
     maximum_gap_s: float = 0.5
     maximum_lost_events: int = 0
     maximum_step_translation_m: float = 0.25
@@ -110,8 +111,12 @@ def _analyze_records(records: Iterable[dict], thresholds: MotionThresholds | Non
     max_angular_speed = max(angular_speeds)
     if duration < limits.minimum_duration_s:
         failures.append(f"duration {duration:.3f}s is below {limits.minimum_duration_s:.3f}s")
-    if rate < limits.minimum_rate_hz or info_rate < limits.minimum_rate_hz:
-        failures.append("odometry and odometry-info rate must meet minimum")
+    if rate < limits.minimum_rate_hz:
+        failures.append(f"odometry rate {rate:.3f}Hz is below {limits.minimum_rate_hz:.3f}Hz")
+    if info_rate < limits.minimum_info_rate_hz:
+        failures.append(
+            f"odometry-info rate {info_rate:.3f}Hz is below {limits.minimum_info_rate_hz:.3f}Hz"
+        )
     if max_gap > limits.maximum_gap_s:
         failures.append(f"maximum message or receive gap {max_gap:.3f}s exceeds {limits.maximum_gap_s:.3f}s")
     if lost_events > limits.maximum_lost_events:
@@ -177,10 +182,21 @@ def main() -> int:
     parser.add_argument("input", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--minimum-duration-s", type=float, default=10.0)
+    parser.add_argument("--minimum-rate-hz", type=float, default=5.0)
+    parser.add_argument("--minimum-info-rate-hz", type=float, default=5.0)
+    parser.add_argument("--maximum-gap-s", type=float, default=0.5)
     parser.add_argument("--upstream-failure")
     args = parser.parse_args()
     records = [json.loads(line) for line in args.input.read_text(encoding="utf-8").splitlines() if line]
-    report = analyze_records(records, MotionThresholds(minimum_duration_s=args.minimum_duration_s))
+    report = analyze_records(
+        records,
+        MotionThresholds(
+            minimum_duration_s=args.minimum_duration_s,
+            minimum_rate_hz=args.minimum_rate_hz,
+            minimum_info_rate_hz=args.minimum_info_rate_hz,
+            maximum_gap_s=args.maximum_gap_s,
+        ),
+    )
     if args.upstream_failure:
         report["status"] = "FAIL"
         report.setdefault("failures", []).insert(0, args.upstream_failure)

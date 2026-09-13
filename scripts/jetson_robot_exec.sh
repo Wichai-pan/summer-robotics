@@ -10,11 +10,16 @@ Device flags (only requested devices are exposed to the container):
   --white           white-arm/base controller (USB serial 5B3D040988)
   --black           black-arm/head controller (USB serial 5B3D043224)
   --ports-readonly  both controller nodes with read-only device permission
+  --calibration-write
+                    mount the LeRobot calibration directory read-write
+                    (default is read-only; use only for an explicit calibration update)
   --host-network    share the Jetson network namespace (for inbound services)
   --wrist-a         wrist camera at physical USB path 2.4.1, index0
   --wrist-b         wrist camera at physical USB path 2.4.3, index0
   --interactive     attach the current SSH terminal to Docker (for keyboard/input tools)
   --x11             forward a container GUI to the SSH client's X11 display (no hardware implied)
+  --session-role NAME
+                    label this session for scoped stop commands (internal use)
 
 Examples:
   ./scripts/jetson_robot_exec.sh --ports-readonly -- python3 tools/portutil.py
@@ -38,7 +43,9 @@ requested_resources=()
 interactive_args=()
 x11_args=()
 network_args=()
+session_role="general"
 relay_env_args=()
+calibration_mount="type=bind,src=$calibration_root,dst=/root/.cache/huggingface/lerobot/calibration,readonly"
 
 request_resource() {
   local resource="$1"
@@ -115,6 +122,10 @@ while [[ $# -gt 0 ]]; do
       resolve_board 5B3D043224 r black
       shift
       ;;
+    --calibration-write)
+      calibration_mount="type=bind,src=$calibration_root,dst=/root/.cache/huggingface/lerobot/calibration"
+      shift
+      ;;
     --wrist-a) resolve_wrist 2.4.1; shift ;;
     --wrist-b) resolve_wrist 2.4.3; shift ;;
     --interactive) interactive_args=(-i -t); shift ;;
@@ -140,6 +151,14 @@ while [[ $# -gt 0 ]]; do
         --mount "type=bind,src=$xauthority_path,dst=/root/.Xauthority,readonly"
       )
       shift
+      ;;
+    --session-role)
+      session_role="${2:?missing session role}"
+      [[ "$session_role" =~ ^[a-z0-9][a-z0-9-]*$ ]] || {
+        echo "Invalid --session-role: $session_role" >&2
+        exit 2
+      }
+      shift 2
       ;;
     --) shift; break ;;
     -h|--help) usage; exit 0 ;;
@@ -215,6 +234,7 @@ watchdog_pid=$!
 docker_cmd=(docker run --rm \
   --name "$container_name" \
   --cidfile "$container_cidfile" \
+  --label "forestbridge.session.role=$session_role" \
   "${interactive_args[@]}" \
   "${network_args[@]}" \
   "${x11_args[@]}" \
@@ -224,7 +244,7 @@ docker_cmd=(docker run --rm \
   "${device_args[@]}" \
   --mount "type=bind,src=$repo_root,dst=/workspace" \
   --mount "type=bind,src=$data_root,dst=/data" \
-  --mount "type=bind,src=$calibration_root,dst=/root/.cache/huggingface/lerobot/calibration,readonly" \
+  --mount "$calibration_mount" \
   --workdir /workspace \
   --env PYTHONPATH=/workspace/tools:/workspace/external/lerobot/src \
   "$image_name" \

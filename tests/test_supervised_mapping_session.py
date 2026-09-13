@@ -53,6 +53,17 @@ def test_robot_exec_stops_container_when_host_session_exits() -> None:
     assert "for attempt in {1..20}" in script
 
 
+def test_robot_exec_uses_ordered_per_device_locks() -> None:
+    script = ROBOT_EXEC_SCRIPT.read_text(encoding="utf-8")
+    assert "FORESTBRIDGE_HARDWARE_LOCK_DIR" in script
+    assert "for resource in gemini white black wrist-2-4-1 wrist-2-4-3" in script
+    assert 'request_resource gemini' in script
+    assert 'resolve_board 5B3D040988 rw white' in script
+    assert 'resolve_board 5B3D043224 rw black' in script
+    assert 'flock --nonblock "$lock_fd"' in script
+    assert "forestbridge-xlerobot.lock" not in script
+
+
 @pytest.mark.skipif(os.name == "nt", reason="requires Linux process and flock semantics")
 @pytest.mark.parametrize("cid_delay_s", [0.0, 1.5])
 def test_robot_exec_watchdog_cleans_fake_container_across_cid_race(

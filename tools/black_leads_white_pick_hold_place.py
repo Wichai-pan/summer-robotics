@@ -37,7 +37,12 @@ from black_leads_white_pick_hold import (
 )
 from manipulation_state_machine import State, StateMachine, pick_frames_enabled, place_frames_enabled
 from portutil import BOARDS, PortResolutionError, resolve_port
-from wrist_roll_velocity_follow import DEG_PER_TICK, velocity_command_raw, wrapped_tick_delta
+from wrist_roll_velocity_follow import (
+    DEG_PER_TICK,
+    ENCODER_TICKS,
+    velocity_command_raw,
+    wrapped_tick_delta,
+)
 
 
 GLOBAL_ABORT_KEY = "x"
@@ -66,6 +71,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--wrist-max-travel-deg", type=float, default=60.0)
     parser.add_argument("--max-hold-temperature-c", type=float, default=60.0)
     parser.add_argument("--max-hold-gripper-error", type=float, default=8.0)
+    parser.add_argument("--auto-return-speed-deg-s", type=float, default=12.0)
+    parser.add_argument("--auto-return-gripper-speed-s", type=float, default=30.0)
+    parser.add_argument("--auto-return-max-joint-travel-deg", type=float, default=45.0)
+    parser.add_argument("--auto-return-max-gripper-travel", type=float, default=60.0)
+    parser.add_argument("--auto-return-tolerance-deg", type=float, default=2.0)
+    parser.add_argument("--auto-return-gripper-tolerance", type=float, default=3.0)
+    parser.add_argument("--auto-return-timeout-s", type=float, default=30.0)
+    parser.add_argument("--auto-return-settle-s", type=float, default=0.5)
 
     recording = parser.add_argument_group("two independent ACT datasets")
     recording.add_argument("--pick-record-root", type=Path, required=True)
@@ -106,6 +119,14 @@ def validate_args(args: argparse.Namespace) -> None:
         args.wrist_max_travel_deg,
         args.max_hold_temperature_c,
         args.max_hold_gripper_error,
+        args.auto_return_speed_deg_s,
+        args.auto_return_gripper_speed_s,
+        args.auto_return_max_joint_travel_deg,
+        args.auto_return_max_gripper_travel,
+        args.auto_return_tolerance_deg,
+        args.auto_return_gripper_tolerance,
+        args.auto_return_timeout_s,
+        args.auto_return_settle_s,
         args.max_camera_age_s,
         args.folded_tolerance_deg,
         args.folded_gripper_tolerance,
@@ -201,7 +222,12 @@ def wrist_to_position_hold(white: object) -> int:
     return position_mode_raw
 
 
-def wrist_to_velocity_follow(white: object) -> None:
+def shift_wrist_raw_coordinate(position_mode_raw: int, coordinate_shift: int) -> int:
+    """Translate a raw reference into the wrist's current mode coordinate."""
+    return (int(position_mode_raw) + int(coordinate_shift)) % ENCODER_TICKS
+
+
+def wrist_to_velocity_follow(white: object) -> tuple[int, int]:
     from lerobot.motors.feetech import OperatingMode
 
     position_mode_raw = raw_wrist(white.bus)
@@ -221,6 +247,7 @@ def wrist_to_velocity_follow(white: object) -> None:
         f"腕部已安全切换为速度跟随：raw {position_mode_raw} -> {velocity_mode_raw} "
         f"（模式坐标偏移 {coordinate_shift:+d} ticks，不是运动命令）。"
     )
+    return velocity_mode_raw, coordinate_shift
 
 
 @dataclass
@@ -230,6 +257,15 @@ class FollowSample:
     wrist_actual_deg: float
     wrist_target_deg: float
     wrist_requested_deg: float
+
+
+@dataclass
+class FixedTargetSample:
+    white_now: dict[str, float]
+    command: dict[str, float]
+    target_errors: dict[str, float]
+    wrist_error_deg: float
+    wrist_velocity_raw: int
 
 
 class RelativeFollower:
@@ -357,6 +393,104 @@ class RelativeFollower:
             wrist_requested_deg=wrist_requested_deg,
         )
 
+    def step_fixed_target(
+        self,
+        recorder: Any,
+        *,
+        elapsed: float,
+        target: dict[str, float],
+        wrist_target_raw: int,
+        arm_step: float,
+        gripper_step: float,
+        record: bool,
+    ) -> FixedTargetSample:
+        """Move toward one white-arm pose without using black-arm deltas."""
+        black_now = positions(self.black.get_observation())
+        self.command = slew_positions(self.command, target, arm_step, gripper_step)
+        self.white.bus.sync_write("Goal_Position", self.command)
+
+        black_wrist_raw = raw_wrist(self.black.bus)
+        white_wrist_raw = raw_wrist(self.white.bus)
+        black_wrist_step = wrapped_tick_delta(
+            black_wrist_raw, self.black_wrist_previous
+        )
+        white_wrist_step = wrapped_tick_delta(
+            white_wrist_raw, self.white_wrist_previous
+        )
+        self.black_wrist_previous = black_wrist_raw
+        self.white_wrist_previous = white_wrist_raw
+        max_feedback_step = int(round(45.0 / DEG_PER_TICK))
+        if (
+            abs(black_wrist_step) > max_feedback_step
+            or abs(white_wrist_step) > max_feedback_step
+        ):
+            raise RuntimeError(
+                "implausible wrist encoder jump during auto return: "
+                f"black={black_wrist_step}, white={white_wrist_step}"
+            )
+        self.black_wrist_ticks += black_wrist_step
+        self.white_wrist_ticks += white_wrist_step
+
+        wrist_error_deg = (
+            wrapped_tick_delta(wrist_target_raw, white_wrist_raw) * DEG_PER_TICK
+        )
+        wrist_velocity_raw = velocity_command_raw(
+            wrist_error_deg,
+            self.args.wrist_gain_per_s,
+            self.args.wrist_max_speed_deg_s,
+            self.args.wrist_deadband_deg,
+        )
+        self.white.bus.write(
+            "Goal_Velocity", WRIST, wrist_velocity_raw, normalize=False
+        )
+
+        white_now = positions(self.white.get_observation())
+        tracking_error = {
+            joint: self.command[joint] - white_now[joint]
+            for joint in POSITION_JOINTS
+        }
+        arm_tracking = {
+            joint: abs(error)
+            for joint, error in tracking_error.items()
+            if joint != "gripper"
+        }
+        worst = max(arm_tracking, key=arm_tracking.get)
+        if arm_tracking[worst] > self.args.tracking_error_deg:
+            raise RuntimeError(
+                f"auto-return tracking error {arm_tracking[worst]:.1f}° on {worst} "
+                f"> {self.args.tracking_error_deg:.1f}°"
+            )
+
+        target_errors = {
+            joint: target[joint] - white_now[joint] for joint in POSITION_JOINTS
+        }
+        if record:
+            white_record_state = dict(white_now)
+            white_record_state[WRIST] = (
+                self.white_start[WRIST] + self.white_wrist_ticks * DEG_PER_TICK
+            )
+            black_record_state = dict(black_now)
+            black_record_state[WRIST] = (
+                self.black_start[WRIST] + self.black_wrist_ticks * DEG_PER_TICK
+            )
+            sent_action = dict(self.command)
+            sent_action[WRIST] = wrist_velocity_raw * DEG_PER_TICK
+            tracking_error[WRIST] = wrist_error_deg
+            recorder.add_control_frame(
+                white_state=white_record_state,
+                action=sent_action,
+                black_state=black_record_state,
+                tracking_error=tracking_error,
+                control_elapsed_s=elapsed,
+            )
+        return FixedTargetSample(
+            white_now=white_now,
+            command=dict(self.command),
+            target_errors=target_errors,
+            wrist_error_deg=wrist_error_deg,
+            wrist_velocity_raw=wrist_velocity_raw,
+        )
+
 
 def print_follow_status(elapsed: float, follower: RelativeFollower, sample: FollowSample) -> None:
     deltas = " ".join(
@@ -371,6 +505,63 @@ def print_follow_status(elapsed: float, follower: RelativeFollower, sample: Foll
     print(
         f"\r{elapsed:5.1f}s {deltas} wrist={sample.wrist_actual_deg:+.1f}/"
         f"{sample.wrist_target_deg:+.1f}°{clamped}",
+        end="",
+        flush=True,
+    )
+
+
+def fixed_target_reached(
+    sample: FixedTargetSample,
+    target: dict[str, float],
+    args: argparse.Namespace,
+) -> bool:
+    command_at_target = all(
+        abs(sample.command[joint] - target[joint]) <= 1e-6
+        for joint in POSITION_JOINTS
+    )
+    arm_at_target = all(
+        abs(error) <= args.auto_return_tolerance_deg
+        for joint, error in sample.target_errors.items()
+        if joint != "gripper"
+    )
+    gripper_at_target = (
+        abs(sample.target_errors["gripper"])
+        <= args.auto_return_gripper_tolerance
+    )
+    wrist_at_target = (
+        abs(sample.wrist_error_deg) <= args.auto_return_tolerance_deg
+    )
+    return command_at_target and arm_at_target and gripper_at_target and wrist_at_target
+
+
+def auto_return_travel_violations(
+    current: dict[str, float],
+    target: dict[str, float],
+    wrist_error_deg: float,
+    args: argparse.Namespace,
+) -> dict[str, float]:
+    violations: dict[str, float] = {}
+    for joint in POSITION_JOINTS:
+        error = target[joint] - current[joint]
+        limit = (
+            args.auto_return_max_gripper_travel
+            if joint == "gripper"
+            else args.auto_return_max_joint_travel_deg
+        )
+        if abs(error) > limit:
+            violations[joint] = error
+    if abs(wrist_error_deg) > args.wrist_max_travel_deg:
+        violations[WRIST] = wrist_error_deg
+    return violations
+
+
+def print_fixed_target_status(elapsed: float, sample: FixedTargetSample) -> None:
+    errors = " ".join(
+        f"{joint}={error:+.1f}" for joint, error in sample.target_errors.items()
+    )
+    print(
+        f"\r{elapsed:5.1f}s AUTO_RETURN errors {errors} "
+        f"wrist={sample.wrist_error_deg:+.1f}°",
         end="",
         flush=True,
     )
@@ -594,9 +785,15 @@ def main() -> int:
             f"frames={pick_result['captured_frames']}"
         )
 
-        wrist_to_velocity_follow(white)
+        _, wrist_position_to_velocity_shift = wrist_to_velocity_follow(white)
         white_wrist_velocity_mode = True
+        folded_wrist_velocity_raw = shift_wrist_raw_coordinate(
+            folded_wrist_raw, wrist_position_to_velocity_shift
+        )
         follower.rebase()
+        folded_command = {
+            joint: folded_reference[joint] for joint in POSITION_JOINTS
+        }
         machine.transition(State.PREPARE_PLACE)
         machine.transition(State.RECORD_PLACE)
         started = time.monotonic()
@@ -604,7 +801,8 @@ def main() -> int:
         place_finished = False
         print(
             "状态 RECORD_PLACE：放稳并由桌面支撑后按 p；打开夹爪后按 o；"
-            "空载回到固定收拢姿态后按 q。p/o 为人工直接确认。"
+            "黑臂大致归位后按 w，由白臂低速自动回到固定空载姿态；随后按 q 保存。"
+            "p/o 为人工直接确认。"
         )
         while time.monotonic() - started < args.duration_s:
             loop_started = time.monotonic()
@@ -624,11 +822,98 @@ def main() -> int:
                     print("\n拒绝 o：必须先按 p。")
                     continue
                 machine.transition(State.RETURN_EMPTY)
-                print("\no：人工确认已经松开量杯；请空载回到固定收拢姿态，然后按 q。")
+                print(
+                    "\no：人工确认已经松开量杯；请先用黑臂让白臂大致收回，"
+                    "确认空载且路径无障碍后按 w。"
+                )
+                continue
+            if key == "w":
+                if machine.state is not State.RETURN_EMPTY:
+                    print("\n拒绝 w：必须先依次完成 p 和 o。")
+                    continue
+                auto_return_start = positions(white.get_observation())
+                auto_return_wrist_raw = raw_wrist(white.bus)
+                auto_return_wrist_error = (
+                    wrapped_tick_delta(
+                        folded_wrist_velocity_raw, auto_return_wrist_raw
+                    )
+                    * DEG_PER_TICK
+                )
+                travel_violations = auto_return_travel_violations(
+                    auto_return_start,
+                    folded_command,
+                    auto_return_wrist_error,
+                    args,
+                )
+                if travel_violations:
+                    detail = ", ".join(
+                        f"{joint}={error:+.1f}"
+                        for joint, error in travel_violations.items()
+                    )
+                    print(
+                        "\n拒绝 w：自动归位距离过大："
+                        f"{detail}；请继续用黑臂大致收回后再按 w。"
+                    )
+                    continue
+                machine.transition(State.AUTO_RETURN_EMPTY)
+                print(
+                    "\nw：白臂开始低速自动回到固定空载姿态；自动归位过程继续录制。"
+                    "可随时按 x 全局中止。"
+                )
+                auto_started = time.monotonic()
+                settled_since: float | None = None
+                while True:
+                    auto_loop_started = time.monotonic()
+                    auto_key = control_key_pressed()
+                    if auto_key == GLOBAL_ABORT_KEY:
+                        raise OperatorAbort("operator_global_abort_during_auto_return")
+                    if auto_key is not None:
+                        print("\n自动归位期间只接受 x（丢弃并中止）。")
+                    elapsed = time.monotonic() - started
+                    if elapsed >= args.duration_s:
+                        place_abort_reason = "place_timeout_during_auto_return"
+                        print("\n放下录制在自动归位期间超时；放下片段丢弃。")
+                        return 0
+                    fixed_sample = follower.step_fixed_target(
+                        place_recorder,
+                        elapsed=elapsed,
+                        target=folded_command,
+                        wrist_target_raw=folded_wrist_velocity_raw,
+                        arm_step=args.auto_return_speed_deg_s / args.fps,
+                        gripper_step=args.auto_return_gripper_speed_s / args.fps,
+                        record=True,
+                    )
+                    now = time.monotonic()
+                    if fixed_target_reached(fixed_sample, folded_command, args):
+                        if settled_since is None:
+                            settled_since = now
+                        elif now - settled_since >= args.auto_return_settle_s:
+                            break
+                    else:
+                        settled_since = None
+                    if now - auto_started >= args.auto_return_timeout_s:
+                        raise RuntimeError(
+                            "auto return did not reach the fixed empty pose within "
+                            f"{args.auto_return_timeout_s:.1f}s"
+                        )
+                    if elapsed - last_print >= 0.5:
+                        print_fixed_target_status(elapsed, fixed_sample)
+                        last_print = elapsed
+                    sleep_s = period - (time.monotonic() - auto_loop_started)
+                    if sleep_s > 0:
+                        time.sleep(sleep_s)
+                white.bus.write(
+                    "Goal_Velocity", WRIST, 0, normalize=False, num_retry=3
+                )
+                machine.transition(State.WAIT_FINAL_Q)
+                print(
+                    "\n自动归位完成：白臂保持固定空载姿态。请在 1–2 秒内按 q，"
+                    "停止放下录像并保存。"
+                )
                 continue
             if key == "q":
-                if machine.state is not State.RETURN_EMPTY:
-                    print("\n拒绝 q：必须依次完成 p 和 o。")
+                if machine.state is not State.WAIT_FINAL_Q:
+                    print("\n拒绝 q：必须依次完成 p、o 和 w。")
                     continue
                 machine.transition(State.VERIFY_EMPTY)
                 final_pose = positions(white.get_observation())
@@ -639,14 +924,14 @@ def main() -> int:
                     args.folded_tolerance_deg,
                     args.folded_gripper_tolerance,
                     current_wrist_raw=final_wrist_raw,
-                    reference_wrist_raw=folded_wrist_raw,
+                    reference_wrist_raw=folded_wrist_velocity_raw,
                 )
                 if violations:
-                    machine.transition(State.RETURN_EMPTY)
+                    machine.transition(State.WAIT_FINAL_Q)
                     detail = ", ".join(
                         f"{joint}={error:+.1f}" for joint, error in violations.items()
                     )
-                    print(f"\n空载终点检查未通过：{detail}；继续调整后再按 q。")
+                    print(f"\n空载终点检查未通过：{detail}；继续保持，稍后再按 q。")
                     continue
                 machine.transition(State.FINALIZE_PLACE)
                 place_finished = True
@@ -657,14 +942,28 @@ def main() -> int:
                 return 0
 
             elapsed = time.monotonic() - started
-            sample = follower.step(
-                place_recorder,
-                elapsed=elapsed,
-                record=place_frames_enabled(machine.state),
-            )
-            if elapsed - last_print >= 0.5:
-                print_follow_status(elapsed, follower, sample)
-                last_print = elapsed
+            if machine.state is State.WAIT_FINAL_Q:
+                fixed_sample = follower.step_fixed_target(
+                    place_recorder,
+                    elapsed=elapsed,
+                    target=folded_command,
+                    wrist_target_raw=folded_wrist_velocity_raw,
+                    arm_step=args.auto_return_speed_deg_s / args.fps,
+                    gripper_step=args.auto_return_gripper_speed_s / args.fps,
+                    record=place_frames_enabled(machine.state),
+                )
+                if elapsed - last_print >= 0.5:
+                    print_fixed_target_status(elapsed, fixed_sample)
+                    last_print = elapsed
+            else:
+                sample = follower.step(
+                    place_recorder,
+                    elapsed=elapsed,
+                    record=place_frames_enabled(machine.state),
+                )
+                if elapsed - last_print >= 0.5:
+                    print_follow_status(elapsed, follower, sample)
+                    last_print = elapsed
             sleep_s = period - (time.monotonic() - loop_started)
             if sleep_s > 0:
                 time.sleep(sleep_s)

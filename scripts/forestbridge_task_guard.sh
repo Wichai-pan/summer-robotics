@@ -6,7 +6,8 @@
 forestbridge_task_guard_begin() {
   local data_root="${FORESTBRIDGE_DATA_ROOT:-/home/jetsonl7/robot-data}"
   local guard_dir="${FORESTBRIDGE_TASK_ACTIVE_DIR:-$data_root/runtime/forestbridge-task-active}"
-  local lock_path="${FORESTBRIDGE_HARDWARE_LOCK:-/tmp/forestbridge-xlerobot.lock}"
+  local lock_dir="${FORESTBRIDGE_HARDWARE_LOCK_DIR:-/tmp/forestbridge-xlerobot-locks}"
+  local lock_path="$lock_dir/gemini.lock"
   local wait_s="${FORESTBRIDGE_TASK_GUARD_WAIT_S:-25}"
   local owner_pid owner_start existing_pid existing_start
 
@@ -36,7 +37,8 @@ forestbridge_task_guard_begin() {
   export FORESTBRIDGE_TASK_GUARD_OWNER="$owner_pid:$owner_start"
   FORESTBRIDGE_TASK_GUARD_OWNED=true
 
-  echo "Foreground task announced; waiting for any in-flight camera snapshot to release hardware."
+  mkdir -p "$lock_dir"
+  echo "Foreground task announced; waiting for any in-flight Gemini snapshot to release the camera."
   if ! flock --wait "$wait_s" "$lock_path" true; then
     echo "Timed out after ${wait_s}s waiting for the hardware lock: $lock_path" >&2
     forestbridge_task_guard_end

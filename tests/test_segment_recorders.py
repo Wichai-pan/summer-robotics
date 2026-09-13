@@ -1,6 +1,14 @@
 import ast
 from pathlib import Path
+from types import SimpleNamespace
 
+from black_leads_white_pick_hold_place import (
+    FixedTargetSample,
+    RelativeFollower,
+    auto_return_travel_violations,
+    fixed_target_reached,
+    shift_wrist_raw_coordinate,
+)
 from manipulation_state_machine import State, StateMachine, pick_frames_enabled, place_frames_enabled
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -93,6 +101,23 @@ def test_combined_wrist_velocity_rebases_after_mode_switch() -> None:
     assert mode_write < zero_velocity < velocity_read < enable
 
 
+def test_combined_wrist_reference_is_shifted_into_velocity_coordinates() -> None:
+    # Values observed on the real arm: the same physical pose was raw 19 in
+    # position mode and raw 2457 in velocity mode.
+    shift = -1658
+    assert shift_wrist_raw_coordinate(19, shift) == 2457
+    assert shift_wrist_raw_coordinate(4053, shift) == 2395
+
+
+def test_combined_q_uses_the_velocity_mode_wrist_reference() -> None:
+    source = (ROOT / "tools/black_leads_white_pick_hold_place.py").read_text(
+        encoding="utf-8"
+    )
+    assert "reference_wrist_raw=folded_wrist_velocity_raw" in source
+    assert 'if key == "w"' in source
+    assert "State.WAIT_FINAL_Q" in source
+
+
 def test_pick_defers_success_save_until_hold_is_safely_ended() -> None:
     source = (ROOT / "tools/black_leads_white_pick_hold.py").read_text(encoding="utf-8")
     assert "recorder.stop_capture()" in source
@@ -173,6 +198,8 @@ def test_complete_pick_and_place_state_paths_are_legal() -> None:
         State.VERIFY_PLACE,
         State.VERIFY_RELEASE,
         State.RETURN_EMPTY,
+        State.AUTO_RETURN_EMPTY,
+        State.WAIT_FINAL_Q,
         State.VERIFY_EMPTY,
         State.FINALIZE_PLACE,
         State.DONE,
@@ -189,4 +216,149 @@ def test_recording_boundaries_exclude_hold_navigation_and_finalization() -> None
     assert place_frames_enabled(State.RECORD_PLACE)
     assert place_frames_enabled(State.VERIFY_RELEASE)
     assert place_frames_enabled(State.RETURN_EMPTY)
+    assert place_frames_enabled(State.AUTO_RETURN_EMPTY)
+    assert place_frames_enabled(State.WAIT_FINAL_Q)
     assert not place_frames_enabled(State.FINALIZE_PLACE)
+
+
+def test_auto_return_requires_command_feedback_and_wrist_to_reach_target() -> None:
+    target = {
+        "shoulder_pan": 1.0,
+        "shoulder_lift": 2.0,
+        "elbow_flex": 3.0,
+        "wrist_flex": 4.0,
+        "gripper": 5.0,
+    }
+    args = SimpleNamespace(
+        auto_return_tolerance_deg=2.0,
+        auto_return_gripper_tolerance=3.0,
+    )
+    reached = FixedTargetSample(
+        white_now=dict(target),
+        command=dict(target),
+        target_errors={joint: 0.0 for joint in target},
+        wrist_error_deg=1.0,
+        wrist_velocity_raw=0,
+    )
+    assert fixed_target_reached(reached, target, args)
+
+    wrist_not_reached = FixedTargetSample(
+        white_now=dict(target),
+        command=dict(target),
+        target_errors={joint: 0.0 for joint in target},
+        wrist_error_deg=2.1,
+        wrist_velocity_raw=1,
+    )
+    assert not fixed_target_reached(wrist_not_reached, target, args)
+
+
+def test_auto_return_rejects_large_unsupervised_correction() -> None:
+    target = {
+        "shoulder_pan": 0.0,
+        "shoulder_lift": 0.0,
+        "elbow_flex": 0.0,
+        "wrist_flex": 0.0,
+        "gripper": 0.0,
+    }
+    args = SimpleNamespace(
+        auto_return_max_joint_travel_deg=45.0,
+        auto_return_max_gripper_travel=60.0,
+        wrist_max_travel_deg=60.0,
+    )
+    safe = {joint: 0.0 for joint in target}
+    assert not auto_return_travel_violations(safe, target, 0.0, args)
+
+    too_far = dict(safe)
+    too_far["elbow_flex"] = -46.0
+    assert auto_return_travel_violations(too_far, target, 0.0, args) == {
+        "elbow_flex": 46.0
+    }
+    assert auto_return_travel_violations(safe, target, 61.0, args) == {
+        "wrist_roll": 61.0
+    }
+
+
+def test_auto_return_records_actual_position_and_wrist_velocity_commands() -> None:
+    class FakeBus:
+        def __init__(self, wrist_raw: int) -> None:
+            self.wrist_raw = wrist_raw
+            self.position_command = None
+            self.wrist_velocity = None
+
+        def read(self, name, motor, normalize=True):
+            assert name == "Present_Position"
+            assert motor == "wrist_roll"
+            assert not normalize
+            return self.wrist_raw
+
+        def sync_write(self, name, command):
+            assert name == "Goal_Position"
+            self.position_command = dict(command)
+
+        def write(self, name, motor, value, normalize=True):
+            assert name == "Goal_Velocity"
+            assert motor == "wrist_roll"
+            assert not normalize
+            self.wrist_velocity = value
+
+    class FakeRobot:
+        def __init__(self, values, wrist_raw):
+            self.values = dict(values)
+            self.bus = FakeBus(wrist_raw)
+
+        def get_observation(self):
+            return {f"{joint}.pos": value for joint, value in self.values.items()}
+
+    class FakeRecorder:
+        def __init__(self):
+            self.frames = []
+
+        def add_control_frame(self, **frame):
+            self.frames.append(frame)
+
+    joints = {
+        "shoulder_pan": 0.0,
+        "shoulder_lift": 0.0,
+        "elbow_flex": 0.0,
+        "wrist_flex": 0.0,
+        "wrist_roll": 0.0,
+        "gripper": 0.0,
+    }
+    follower = RelativeFollower.__new__(RelativeFollower)
+    follower.black = FakeRobot(joints, wrist_raw=100)
+    follower.white = FakeRobot(joints, wrist_raw=100)
+    follower.args = SimpleNamespace(
+        wrist_gain_per_s=1.5,
+        wrist_max_speed_deg_s=8.0,
+        wrist_deadband_deg=1.5,
+        tracking_error_deg=15.0,
+    )
+    follower.command = {joint: 0.0 for joint in joints if joint != "wrist_roll"}
+    follower.black_start = dict(joints)
+    follower.white_start = dict(joints)
+    follower.black_wrist_previous = 100
+    follower.white_wrist_previous = 100
+    follower.black_wrist_ticks = 0
+    follower.white_wrist_ticks = 0
+    recorder = FakeRecorder()
+    target = {joint: 10.0 for joint in follower.command}
+
+    sample = follower.step_fixed_target(
+        recorder,
+        elapsed=1.0,
+        target=target,
+        wrist_target_raw=200,
+        arm_step=0.6,
+        gripper_step=1.5,
+        record=True,
+    )
+
+    assert sample.command["shoulder_pan"] == 0.6
+    assert sample.command["gripper"] == 1.5
+    assert follower.white.bus.position_command == sample.command
+    assert follower.white.bus.wrist_velocity > 0
+    assert len(recorder.frames) == 1
+    recorded = recorder.frames[0]
+    assert recorded["action"]["shoulder_pan"] == 0.6
+    assert recorded["action"]["gripper"] == 1.5
+    assert recorded["action"]["wrist_roll"] > 0

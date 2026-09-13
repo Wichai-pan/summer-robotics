@@ -7,6 +7,7 @@ import tools.base_keyboard as base_keyboard
 from tools.base_keyboard import (
     THETA_SPEED,
     XY_SPEED,
+    OdomSafetyState,
     TerminalInput,
     body_to_wheel_raw,
     command_from_keys,
@@ -15,6 +16,23 @@ from tools.base_keyboard import (
     shutdown_hardware,
     write_wheel_velocities,
 )
+
+
+def test_odom_safety_state_revokes_control_after_continuous_loss() -> None:
+    state = OdomSafetyState(loss_timeout_s=0.75, stale_timeout_s=1.0)
+    state.observe(False, now=10.0)
+    state.observe(True, now=10.1)
+    assert state.abort_reason(10.84) is None
+    assert "remained lost" in state.abort_reason(10.86)
+
+
+def test_odom_safety_state_recovers_before_timeout_and_detects_stale_topic() -> None:
+    state = OdomSafetyState(loss_timeout_s=0.75, stale_timeout_s=1.0)
+    state.observe(False, now=20.0)
+    state.observe(True, now=20.1)
+    state.observe(False, now=20.5)
+    assert state.abort_reason(21.49) is None
+    assert "messages stopped" in state.abort_reason(21.5)
 
 
 def test_wasd_qe_mapping_matches_established_base_convention() -> None:

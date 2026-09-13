@@ -1,0 +1,40 @@
+{
+  "schema": "forestbridge/act_fixed_post_grasp_lift/v1",
+  "purpose": "At the demonstrated lowest approach point, close once on paper tissue, then lift and retract without contact judgment",
+  "source_dataset": "small_measuring_cup_pick_workspace10cm_v1",
+  "source_episodes": 60,
+  "switch_step": 180,
+  "single_grasp": {
+    "duration_steps": 40,
+    "target_position": 23.0
+  },
+  "waypoints": [
+    {
+      "duration_steps": 40,
+      "positions": {
+        "shoulder_pan": -7.0,
+        "shoulder_lift": -10.0,
+        "elbow_flex": -35.0,
+        "wrist_flex": -57.0
+      }
+    },
+    {
+      "duration_steps": 80,
+      "positions": {
+        "shoulder_pan": -7.0,
+        "shoulder_lift": -10.0,
+        "elbow_flex": 20.0,
+        "wrist_flex": -99.0
+      }
+    },
+    {
+      "duration_steps": 40,
+      "positions": {
+        "shoulder_pan": -7.0,
+        "shoulder_lift": -22.0,
+        "elbow_flex": 20.0,
+        "wrist_flex": -99.0
+      }
+    }
+  ]
+}
